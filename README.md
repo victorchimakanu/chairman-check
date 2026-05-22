@@ -1,128 +1,135 @@
 # ChairmanCheck
 
-> Verifier-first multi-agent picking for Blackbox.
+**Picks the best AI-generated code based on evidence, not vibes.**
 
-Blackbox's k-agents run N models in parallel on the same task. A "Chairman" LLM then picks the winner — based on what the code *looks like*. ChairmanCheck makes it pick based on **evidence**: tests, mutation score, diff size, runtime, and token cost.
+When you ask multiple AI models to fix the same bug, they all come back with different answers. ChairmanCheck runs real tests on each one, scores them on how robust they actually are, and picks a winner — with reasons.
 
-## Why this exists
-
-> "The bottleneck is no longer generation. It's verification." — Addy Osmani
-
-Every multi-agent coding tool that shipped in early 2026 (Blackbox k-agents, Grok Build, Windsurf, Claude Code Agent Teams, Codex CLI Agents SDK, Devin) hit the same wall: judging *which* parallel output is best, fast. ChairmanCheck is a small drop-in answer.
-
-## Quick start
-
-```bash
-cd experiments/chairmancheck
-uv sync
-uv run chairmancheck run examples/buggy_calculator
-uv run chairmancheck run examples/slug_generator       # the differentiating demo
-```
-
-Sample output:
+## What you'll see
 
 ```
 ─────────── ChairmanCheck — slug_generator ───────────
  Model                    Tests   Pass   Mutation       Diff   Time    Tokens   Verdict
- claude-sonnet-4.6        11/11   100%   72% (18/25)    29     142ms   674      ★ winner
- gpt-5.3-codex            11/11   100%   44% (11/25)    13     128ms   497
- gemini-3.1-pro-preview   11/11   100%   60% (15/25)    22     151ms   1310
+ claude-sonnet-4.6        11/11   100%   64% (7/11)     29     339ms   674
+ gpt-5.3-codex            11/11   100%   64% (7/11)     14     265ms   503      ★ winner
+ gemini-3.1-pro-preview   11/11   100%   38% (3/8)      13     276ms   3656
 
- Chairman: claude-sonnet-4.6 — full pass with the strongest mutation score
- across the largest mutant pool. The extra diff lines buy meaningful robustness.
+ Chairman: gpt-5.3-codex — All three passed every test, but Gemini's mutation
+ score was much weaker (38% vs 64%) which means its code isn't really tested
+ by the suite. Codex tied Claude on mutation but won on diff size, speed, and
+ cost.
 ```
 
-## The pipeline
+That's the whole product.
 
-1. **Generate** — call the Blackbox API with N different models in parallel; each returns a fixed version of the buggy file.
-2. **Evaluate** — for each candidate, write it to a temp dir alongside the project's test suite, run `pytest`, time the run, count pass/fail, and measure diff lines vs. the original.
-3. **Mutation-score** — for each candidate that passes its tests, generate up to 25 small AST-level mutations and rerun the test suite against each. Kill rate = how robust the candidate's logic actually is.
-4. **Chair** — send the full scorecard to a Chairman LLM (default Claude Opus 4.7) and ask for a JSON verdict + one-paragraph reason. Falls back to deterministic rule-based ranking if the API call fails.
-5. **Report** — print a Rich table to the terminal and optionally write a Markdown file you can paste into a PR comment.
+## Run it in 3 minutes
 
-## CLI
+You need: Python 3.10+, [`uv`](https://docs.astral.sh/uv/) (`brew install uv` or `curl -LsSf https://astral.sh/uv/install.sh | sh`), and a Blackbox API key.
 
 ```bash
-chairmancheck run <example_dir>
-chairmancheck run <example_dir> --no-mutation     # skip mutation scoring (faster)
-chairmancheck run <example_dir> --no-chairman     # rule-based ranking, no extra API call
-chairmancheck run <example_dir> --report out.md   # write Markdown report for PR comment
-chairmancheck run <example_dir> -m <model> -m <model> -m <model>
+# 1. Clone
+git clone https://github.com/victorchimakanu/chairman-check
+cd chairman-check
+
+# 2. Add your key
+cp .env.example .env
+# edit .env and paste your key (get one at https://app.blackbox.ai/dashboard)
+
+# 3. Install + run
+uv sync
+uv run chairmancheck run examples/slug_generator
 ```
 
-## Mutation kinds (v2)
+You'll see three AI models race to fix a buggy slug-generator. About 30 seconds later you get a scoreboard and a winner.
 
-| Kind | Example |
+Want the result as a Markdown file you can paste into a PR comment?
+
+```bash
+uv run chairmancheck run examples/slug_generator --report out.md
+```
+
+## What the columns mean
+
+| Column | What it tells you |
 |---|---|
-| BinOp swap | `+` ↔ `-`, `*` ↔ `//`, `/` → `*` |
-| Compare swap | `==`/`!=`, `<`/`>=`, `is`/`is not`, `in`/`not in` |
-| BoolOp swap | `and` ↔ `or` |
-| Bool flip | `True` ↔ `False` |
-| Int nudge | `n` → `n+1` |
-| String empty | `"foo"` → `""` |
-| Container empty | `[a, b, c]` → `[]`, `(a, b)` → `()` |
+| **Tests** | How many of the existing tests pass after applying this model's fix. |
+| **Pass** | Same thing as a percentage. |
+| **Mutation** | We make small changes to the candidate's code (swap a `+` for a `-`, flip `True` to `False`, etc.) and re-run the tests. If the tests catch the change, the mutation is "killed." A high kill rate means the tests genuinely cover the code — so a 100% pass rate is real, not lucky. |
+| **Diff** | How many lines this candidate changed vs the original buggy file. Smaller diff = less risky. |
+| **Time** | How long the test suite took to run against this candidate's code. Slower = probably doing more work than needed. |
+| **Tokens** | How many API tokens the model used to produce the fix. Cheaper is better, all else equal. |
 
-Up to 25 mutants per candidate, deterministically sampled (seeded). A high kill rate means the test suite genuinely constrains the candidate's logic.
+## How the winner is picked
 
-## Ranking
+The Chairman (another AI) gets the full scorecard and picks. If for any reason the Chairman call fails, ChairmanCheck falls back to a strict ranking:
 
-| Priority | Field | Direction |
-|---|---|---|
-| 1 | `pass_rate` | desc |
-| 2 | `mutation_score` | desc |
-| 3 | `diff_lines` | asc |
-| 4 | `runtime_ms` | asc |
-| 5 | `tokens` | asc |
+1. Higher **Pass** rate wins.
+2. If tied, higher **Mutation** score wins.
+3. If still tied, smaller **Diff** wins.
+4. If still tied, faster **Time** wins.
+5. If still tied, fewer **Tokens** wins.
 
-A candidate that errored or has 0 tests run cannot win.
+A candidate that errored or has zero tests can never win.
 
-## Add your own task
+## Plug in your own task
+
+Make a folder that looks like this:
 
 ```
 examples/my_task/
-├── conftest.py         # sys.path shim (already done)
-├── source.py           # the buggy file
-├── test_source.py      # the acceptance suite
-└── spec.md             # plain-English description of what to fix
+├── conftest.py         # one-liner that lets the tests find your code
+├── source.py           # the buggy file you want fixed
+├── test_source.py      # tests that describe what "fixed" means
+└── spec.md             # plain-English description for the AI to read
 ```
 
-Then `chairmancheck run examples/my_task`.
+Use `examples/buggy_calculator/` or `examples/slug_generator/` as a template. Then:
 
-## Defaults
+```bash
+uv run chairmancheck run examples/my_task
+```
 
-| Setting | Value |
+## Useful flags
+
+```bash
+chairmancheck run <folder>                        # full pipeline (default)
+chairmancheck run <folder> --no-mutation          # skip mutation testing (faster)
+chairmancheck run <folder> --no-chairman          # skip the LLM judge, use rules
+chairmancheck run <folder> --report out.md        # also write a Markdown report
+chairmancheck run <folder> -m <model> -m <model>  # try different models
+```
+
+## Which models does it use by default?
+
+| Role | Model |
 |---|---|
-| Candidates | `blackboxai/anthropic/claude-sonnet-4.6`, `blackboxai/openai/gpt-5.3-codex`, `blackboxai/google/gemini-3.1-pro-preview` |
-| Chairman | `blackboxai/anthropic/claude-opus-4.7` |
-| API base | `https://api.blackbox.ai` |
-| Temperature | 0.2 (candidates), 0.0 (chairman) |
-| Mutants per candidate | up to 25, seeded sample |
+| Candidate 1 | `blackboxai/anthropic/claude-sonnet-4.6` |
+| Candidate 2 | `blackboxai/openai/gpt-5.3-codex` |
+| Candidate 3 | `blackboxai/google/gemini-3.1-pro-preview` |
+| Chairman (judge) | `blackboxai/anthropic/claude-opus-4.7` |
 
-## Config
+You can override any of them with `-m <model_id>` (repeat the flag for multiple).
 
-Reads `BLACKBOX_API_KEY` from `.env` (project root or this experiment dir).
+## Run the tests
 
-## Tests
+ChairmanCheck has its own test suite:
 
 ```bash
 uv run pytest tests/
 ```
 
-20 unit tests cover the pure-function parts: code extraction, diff counting, ranking logic, and every mutation kind.
+20 tests covering the ranking logic, code extraction, diff counting, and every mutation kind.
 
-## CI
+## How it works (one paragraph)
 
-GitHub Actions workflow at `.github/workflows/ci.yml` runs `uv run pytest tests/` on every push and PR.
+When you run `chairmancheck run <folder>`, it (1) reads your `spec.md` and `source.py`, (2) sends the spec to N models in parallel via the Blackbox API, (3) writes each model's fix into a temp copy of your folder and runs `pytest`, (4) for any candidate that passes all tests, generates up to 25 small AST-level mutations and re-runs the tests against each, (5) builds a scorecard per candidate, (6) sends the scorecard to the Chairman LLM for a verdict, and (7) renders a table.
 
-## Blackbox Skill
+## Why this exists
 
-`.blackbox/skills/chairmancheck/SKILL.md` registers ChairmanCheck as a Blackbox skill. Drop it into any repo and a `blackbox session` in that repo will discover it when the user runs `/multi-agent` or asks "which candidate is best."
+In early 2026, every major AI coding tool shipped "multi-agent" mode — including Blackbox's k-agents. They all ran into the same problem: when N models produce N answers, who decides which one wins? Most tools have another AI eyeball the code and pick. That's vibes.
 
-## Roadmap
+ChairmanCheck makes the pick on evidence: real tests, real mutation scores, real cost numbers.
 
-- **v3:** language adapters past Python+pytest (JS+vitest, Go+go test). Needs a `Runner` abstraction.
-- **v3:** in-session `/multi-agent` integration so the Chairman uses ChairmanCheck's evidence live.
-- **v3:** statement-removal and `not`-toggle mutations (require structural AST surgery rather than in-place mutation).
+> "The bottleneck is no longer generation. It's verification." — Addy Osmani
 
 ## License
 
